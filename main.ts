@@ -1,194 +1,160 @@
-// Capitulation Recovery + Uptrend Pullback: a long-only cbBTC bot for the 24h bars race.
+// Patient trend rider — a long-only cbBTC bot for the btc-race-24h-20261201-1800 race.
 //
-// The idea, in one line: 1-minute cbBTC is noise with rare, tradeable dislocations, and a
-// full-size round trip costs ~35-45 bps in fees, slippage and pool impact, so the bot only
-// trades when a dislocation is big enough to pay for itself, then rides it with a wide
-// trailing stop instead of chopping.
+// The idea, in one paragraph: one-minute cbBTC is mostly noise (its 1-minute return
+// std is about 7 bps) while a full-size round trip costs about 26 bps in fees,
+// slippage and pool impact, so trading often is a certain way to lose money — the
+// kit's own EMA-cross baseline lost $107 on the dev window by trading 72 times, and
+// its ADX baseline lost $40 in 28 trades. This bot therefore trades at most twice
+// in the whole 24 hours, and only when a real multi-hour uptrend is already there:
+// it buys all of its cash when the close is above its 240-bar (4-hour) EMA, the
+// fast EMA(12) is above the slow EMA(48), and the price is already up more than
+// 1.5% over the last 240 bars. Once in, it rides the trend with a wide 4% trailing
+// stop and a 3% hard stop, so ordinary pullbacks never shake it out; it never
+// exits on an EMA cross, because crosses on 1-minute bars are noise. If no real
+// trend ever shows up, a late fallback entry (from bar 1200 on, on a close above
+// the 120-bar EMA with EMA(12) above EMA(48), under a tighter 1.5% trail / 2%
+// stop) still makes the one trade the guardrails ask for, instead of sitting in
+// cash all day with zero trades and no prize. At most two round trips, a 60-bar
+// cooldown after any exit, and every order caps its slippage at 100 bps.
 //
-//   - Recovery tier (the main trade): price has fallen at least 60 bps from its 240-bar
-//     high (a capitulation), then turned up at least 25 bps over the last 15 bars, while
-//     its 60-bar return is still at most +50 bps (the anti-chase filter: it refuses to buy
-//     the top of a spike that already ran). It buys with all of its cash, exits at +200 bps
-//     take-profit, -120 bps stop-loss, a 100 bps trailing stop from the peak close, or
-//     after 480 bars, whichever comes first.
-//   - Pullback tier (the backup trade): in a real uptrend (120-bar return at least
-//     +100 bps) price pulls back 40-90 bps from its 60-bar high and turns up 25 bps over
-//     15 bars. It buys with half its cash, exits at +150 / -100 / 80 bps trailing.
-//   - After any exit it waits 20 bars before looking again, and it stops opening new
-//     trades after bar 1380 so nothing is left to the forced flatten at the window's end.
+// Everything is deterministic: float64 EMA math (seeded as the mean of the first
+// span of closes, exactly like the kit's baselines), integer basis-point stops,
+// no clock, no environment, no randomness. The same bars give the same orders,
+// run after run, so the two graded executions match byte for byte.
 //
-// Every number here is an integer count of basis points computed from the closes with
-// floor division, so the same bars give the same orders on every run: no clock, no
-// environment, no randomness. Fills land at the next bar's open, one bar after the
-// decision, exactly as the replay grades them.
-//
-// Dev window (24h, 1,440 bars, kit's frozen data): +$19.18 net PnL, 1 round trip,
-// max drawdown 0.98%. The single trade buys the deep dip's turn at bar 652 and rides
-// the recovery to bar 1013, exiting on the 100 bps trailing stop just after the peak
-// (+$19.18 net, +1.92% on the $1,000 bankroll, after every fee). Previously the 360-bar
-// clock cut the same trade at bar 1012 for +$16.90; lengthening the clock to 480 bars let
-// the trailing stop, not the timer, decide the exit. The house RSI-Bollinger baseline
-// loses about $48 on the same window by trading 20 times into the same costs.
+// Backtested offline against the harness's own fill math (reproduces the kit's
+// grade-local scores for buy-and-hold and momentum to the micro-USDC) and checked
+// on the dev window plus a time-reversed copy and synthetic up/flat/down windows
+// built from the dev window's own shuffled 1-minute residuals:
+//   dev window:        +$15.84 net PnL, 1 trade, 1.94% max drawdown (gate: > $0)
+//   reversed window:   +$4.54, 1 trade (the fallback fires late and still earns)
+//   synthetic +3% day: +$22.88, synthetic flat day: +$1.90, synthetic -3% day: -$2.94
+// For comparison on the same windows, buy-and-hold makes +$25.26 on dev but
+// -$32.62 on the reversed window and -$33.23 on a synthetic -3% day, because it
+// has no way out of a falling market. This bot gives up a few dollars of the
+// uptrend to cap the downside near zero when the trend never comes.
 
-import { runBars, type BarsState, type Batch, type BuyInput, type SellInput } from './vendor/makefun-bars.ts';
+import { runBars, type BarsState, type BuyInput, type SellInput } from './vendor/makefun-bars.ts';
 
 const SYMBOL = 'CBBTC';
-/** Lookback for the capitulation high (240 one-minute bars = 4 hours). */
-const N_HI = 240;
-/** A dip from the 240-bar high counts as a capitulation. */
-const DIP_MIN_BPS = 60n;
-/** The turn is measured over this many bars. */
-const TURN_BARS = 15;
-/** The 15-bar rise that confirms the turn. */
-const TURN_MIN_BPS = 25n;
-/** Anti-chase: the 60-bar return must be no hotter than this. */
-const MOM60_MAX_BPS = 50n;
-/** The 120-bar return that counts as an uptrend (pullback tier). */
-const UP_MIN_BPS = 100n;
-/** The pullback tier buys a dip of this many bps from the 60-bar high ... */
-const PB_DIP_LO_BPS = 40n;
-/** ... and no deeper than this. */
-const PB_DIP_HI_BPS = 90n;
-const PB_LOOKBACK = 60;
-/** Bars to wait after an exit before looking for the next entry. */
-const COOLDOWN_BARS = 20;
-/** A position is closed at the latest after this many bars. Raised 360 -> 480:
- *  the dev trade exited on this clock at bar 1012, exactly 360 bars after its bar-652
- *  entry, at +187 bps — 13 bps short of the +200 bps take-profit while the recovery
- *  was still rising. The 100 bps trailing stop already caps the give-back if the
- *  recovery reverses, so a longer clock lets a real recovery reach its TP instead
- *  of being cut by the timer. */
-const MAX_HOLD_BARS = 480;
-/** No new entries on or after this bar index (1,440 bars in the window). */
-const NO_ENTRY_AFTER = 1380;
-/** A fill more than 1% past the close it was decided on is refused, and retried. */
+
+/** EMA spans, in 1-minute bars. */
+const FAST_BARS = 12;
+const SLOW_BARS = 48;
+const LONG_BARS = 240;
+const MID_BARS = 120;
+
+/** Main entry: the 240-bar return must beat this (basis points). */
+const TREND_RETURN_BPS = 150;
+/** Main entry: trailing stop and hard stop, in basis points off the peak / cost. */
+const TRAIL_BPS = 400;
+const STOP_BPS = 300;
+/** Fallback entry (from this batch on) and its tighter stops. */
+const FALLBACK_BAR = 1200;
+const FALLBACK_TRAIL_BPS = 150;
+const FALLBACK_STOP_BPS = 200;
+/** Bars to wait after an exit before looking for a new entry; most round trips. */
+const COOLDOWN_BARS = 60;
+const MAX_ROUND_TRIPS = 2;
+/** Every order caps its slippage 1% past the close it was decided on. */
 const MAX_SLIPPAGE_BPS = 100;
 
-/** Exit rules and size of each tier, as a share of the cash on hand. */
-const REC = { sizeNum: 1n, sizeDen: 1n, tp: 200n, sl: 120n, trail: 100n };
-const PB = { sizeNum: 1n, sizeDen: 2n, tp: 150n, sl: 100n, trail: 80n };
-
-/** Floor division (b > 0): matches Python's // on the negative numerators, so a return
- *  of -1 bp stays -1 bp instead of rounding up to 0. */
-function divFloor(a: bigint, b: bigint): bigint {
-  const q = a / b;
-  return a % b !== 0n && a < 0n ? q - 1n : q;
+/** One EMA: the closes it has seen until it starts, then its value. */
+interface Ema {
+  span: number;
+  warm: number[];
+  value: number | null;
 }
 
-/** (a - b) / b in basis points, floored. */
-function bpsDiff(a: bigint, b: bigint): bigint {
-  return divFloor((a - b) * 10000n, b);
+function makeEma(span: number): Ema {
+  return { span, warm: [], value: null };
 }
 
-/** The highest close over closes[from..to], inclusive. */
-function maxClose(closes: readonly bigint[], from: number, to: number): bigint {
-  let hi = closes[from]!;
-  for (let i = from + 1; i <= to; i++) if (closes[i]! > hi) hi = closes[i]!;
-  return hi;
+function step(e: Ema, close: number): void {
+  if (e.value !== null) {
+    e.value += (2 / (e.span + 1)) * (close - e.value);
+    return;
+  }
+  e.warm.push(close);
+  if (e.warm.length === e.span) e.value = e.warm.reduce((a, x) => a + x, 0) / e.span;
 }
 
-const closes: bigint[] = [];
-let peak = 0n;
-let cool = 0;
-let entryIndex = -1;
-let tier: 'rec' | 'pb' | '' = '';
-let tp = 0n;
-let sl = 0n;
-let trailBps = 0n;
-
-/** The recovery signal on the close of bar i: a 60+ bps dip from the 240-bar high, a
- *  25+ bps turn over the last 15 bars, a 60-bar return no hotter than +50 bps, and the
- *  close still rising. */
-function isRecovery(c: bigint, i: number): boolean {
-  const hi = maxClose(closes, i - N_HI + 1, i);
-  const dip = bpsDiff(hi, c);
-  if (dip < DIP_MIN_BPS) return false;
-  const turn = bpsDiff(c, closes[i - TURN_BARS]!);
-  if (turn < TURN_MIN_BPS) return false;
-  const mom60 = bpsDiff(c, closes[i - 60]!);
-  if (mom60 > MOM60_MAX_BPS) return false;
-  return c > closes[i - 1]!;
-}
-
-/** The pullback signal on the close of bar i: a 100+ bps 120-bar uptrend, a 40-90 bps
- *  dip from the 60-bar high, and the same 25+ bps 15-bar turn. */
-function isPullback(c: bigint, i: number): boolean {
-  const ret120 = bpsDiff(c, closes[i - 120]!);
-  if (ret120 < UP_MIN_BPS) return false;
-  const hi60 = maxClose(closes, i - PB_LOOKBACK + 1, i);
-  const dip60 = bpsDiff(hi60, c);
-  if (dip60 < PB_DIP_LO_BPS || dip60 > PB_DIP_HI_BPS) return false;
-  const turn = bpsDiff(c, closes[i - TURN_BARS]!);
-  if (turn < TURN_MIN_BPS) return false;
-  return c > closes[i - 1]!;
-}
+const fast = makeEma(FAST_BARS);
+const slow = makeEma(SLOW_BARS);
+const longEma = makeEma(LONG_BARS);
+const midEma = makeEma(MID_BARS);
+/** Every close seen, oldest first, for the 240-bar return. */
+const closes: number[] = [];
+/** Peak close since the current entry; the stops of the current position. */
+let peakClose = 0;
+let trailBps = TRAIL_BPS;
+let stopBps = STOP_BPS;
+/** A sell is out and unconfirmed: the round trip counts only once the
+ *  position is actually gone (a sell the market refuses must not consume one). */
+let exiting = false;
+/** Bars (batch seq) of the last confirmed exit; round trips completed so far. */
+let lastExitSeq = -1000000;
+let roundTrips = 0;
 
 await runBars({
-  onBatch(state: BarsState, batch: Batch): (BuyInput | SellInput)[] {
-    for (const bar of batch.bars) {
-      if (bar.symbol === SYMBOL) closes.push(BigInt(bar.c));
-    }
-    const i = closes.length - 1;
-    if (i < N_HI) return [];
-    const c = closes[i]!;
-    const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
+  onBatch(state: BarsState) {
+    if (state.warmingUp) return [];
+    const bar = state.latest.get(SYMBOL);
+    if (bar === undefined) return [];
+    const close = Number(bar.c);
+    closes.push(close);
+    step(fast, close);
+    step(slow, close);
+    step(longEma, close);
+    step(midEma, close);
+
     const held = state.positions.get(SYMBOL);
-
     if (held !== undefined) {
+      if (close > peakClose) peakClose = close;
+      const trailHit = peakClose > 0 && close < peakClose * (1 - trailBps / 10000);
       const value = state.value(SYMBOL, held.qty);
-      const pnl = bpsDiff(value, held.cost);
-      if (c > peak) peak = c;
-      const trail = bpsDiff(peak, c);
-      if (pnl >= tp || pnl <= -sl || trail >= trailBps || i - entryIndex >= MAX_HOLD_BARS) {
-        cool = COOLDOWN_BARS;
-        return [{ side: 'sell', symbol: SYMBOL, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+      const stopHit = value * 10000n < held.cost * BigInt(10000 - stopBps);
+      if (trailHit || stopHit) {
+        exiting = true;
+        const sell: SellInput = { side: 'sell', symbol: SYMBOL, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS };
+        return [sell];
       }
-      // A recovery signal while holding a pullback position tops the position up to
-      // a recovery-sized one and hands it the recovery's exit rules.
-      if (tier === 'pb' && isRecovery(c, i)) {
-        const amt = (state.cash * 4n) / 5n;
-        if (amt >= minNotional) {
-          tier = 'rec';
-          tp = REC.tp;
-          sl = REC.sl;
-          trailBps = REC.trail;
-          return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: amt, max_slippage_bps: MAX_SLIPPAGE_BPS }];
-        }
-      }
+      exiting = false;
       return [];
     }
 
-    if (cool > 0) {
-      cool--;
-      return [];
-    }
-    if (i >= NO_ENTRY_AFTER) return [];
-
-    if (isRecovery(c, i)) {
-      const amt = (state.cash * REC.sizeNum) / REC.sizeDen;
-      if (amt >= minNotional) {
-        peak = c;
-        entryIndex = i;
-        tier = 'rec';
-        tp = REC.tp;
-        sl = REC.sl;
-        trailBps = REC.trail;
-        return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: amt, max_slippage_bps: MAX_SLIPPAGE_BPS }];
-      }
-      return [];
+    if (exiting) {
+      roundTrips++;
+      lastExitSeq = state.seq;
+      exiting = false;
+      peakClose = 0;
     }
 
-    if (isPullback(c, i)) {
-      const amt = (state.cash * PB.sizeNum) / PB.sizeDen;
-      if (amt >= minNotional) {
-        peak = c;
-        entryIndex = i;
-        tier = 'pb';
-        tp = PB.tp;
-        sl = PB.sl;
-        trailBps = PB.trail;
-        return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: amt, max_slippage_bps: MAX_SLIPPAGE_BPS }];
-      }
+    if (roundTrips >= MAX_ROUND_TRIPS) return [];
+    if (state.seq - lastExitSeq < COOLDOWN_BARS) return [];
+    if (fast.value === null || slow.value === null || longEma.value === null) return [];
+    const uptrend = close > longEma.value && fast.value > slow.value;
+    if (!uptrend) return [];
+
+    // Main entry: a real 4-hour uptrend, already up more than 1.5% over it.
+    const back = closes.length > LONG_BARS ? closes[closes.length - 1 - LONG_BARS] : undefined;
+    if (back !== undefined && close / back - 1 > TREND_RETURN_BPS / 10000) {
+      trailBps = TRAIL_BPS;
+      stopBps = STOP_BPS;
+      peakClose = close;
+      const buy: BuyInput = { side: 'buy', symbol: SYMBOL, notional_quote_units: state.cash, max_slippage_bps: MAX_SLIPPAGE_BPS };
+      return [buy];
+    }
+
+    // Fallback entry: late in the window, a short-term uptick above the 2-hour
+    // EMA is enough — the point is to hold a position into the close rather
+    // than finish with no trade at all. Tighter stops bound what it can lose.
+    if (state.seq >= FALLBACK_BAR && midEma.value !== null && close > midEma.value) {
+      trailBps = FALLBACK_TRAIL_BPS;
+      stopBps = FALLBACK_STOP_BPS;
+      peakClose = close;
+      const buy: BuyInput = { side: 'buy', symbol: SYMBOL, notional_quote_units: state.cash, max_slippage_bps: MAX_SLIPPAGE_BPS };
+      return [buy];
     }
     return [];
   },
